@@ -226,3 +226,171 @@
         (ok token-contract)
     )
 )
+
+(define-private (validate-token-extended (token-trait <sip-010-trait>))
+    (let
+        (
+            (token-contract (contract-of token-trait))
+            (token-info (map-get? whitelisted-tokens { token: token-contract }))
+        )
+        (try! (validate-token token-trait))
+        
+        (asserts! (not (is-eq token-contract (as-contract tx-sender))) ERR-INVALID-TOKEN)
+        
+        (let ((total-supply (try! (contract-call? token-trait get-total-supply))))
+            (asserts! (> total-supply u0) ERR-INVALID-TOKEN)
+        )
+        
+        (let ((decimals (try! (contract-call? token-trait get-decimals))))
+            (asserts! (and (>= decimals u6) (<= decimals u18)) ERR-INVALID-TOKEN)
+        )
+        
+        (ok token-contract)
+    )
+)
+
+;; DEPOSIT & WITHDRAWAL FUNCTIONS
+
+(define-public (deposit (token-trait <sip-010-trait>) (amount uint))
+    (let
+        (
+            (user-principal tx-sender)
+            (current-deposit (default-to { amount: u0, last-deposit-block: u0 }
+                (map-get? user-deposits { user: user-principal })))
+        )
+        (try! (check-valid-amount amount))
+        (try! (check-valid-user user-principal))
+        (try! (validate-token-extended token-trait))
+        (try! (check-rate-limit user-principal))
+        (try! (check-contract-state))
+        
+        (asserts! (>= amount (var-get min-deposit)) ERR-MIN-DEPOSIT-NOT-MET)
+        (asserts! (<= (+ amount (get amount current-deposit)) (var-get max-deposit)) ERR-MAX-DEPOSIT-REACHED)
+
+        (let ((user-balance (try! (contract-call? token-trait get-balance user-principal))))
+            (asserts! (>= user-balance amount) ERR-INSUFFICIENT-BALANCE)
+        )
+
+        (try! (safe-token-transfer token-trait amount user-principal (as-contract tx-sender)))
+        
+        (map-set user-deposits 
+            { user: user-principal }
+            { 
+                amount: (+ amount (get amount current-deposit)),
+                last-deposit-block: stacks-block-height
+            })
+        
+        (var-set total-tvl (+ (var-get total-tvl) amount))
+        (update-rate-limit user-principal)
+        
+        (try! (rebalance-protocols))
+        (ok true)
+    )
+)
+
+(define-public (withdraw (token-trait <sip-010-trait>) (amount uint))
+    (let
+        (
+            (user-principal tx-sender)
+            (current-deposit (default-to { amount: u0, last-deposit-block: u0 }
+                (map-get? user-deposits { user: user-principal })))
+        )
+        (try! (check-valid-amount amount))
+        (try! (check-valid-user user-principal))
+        (try! (validate-token-extended token-trait))
+        (try! (check-rate-limit user-principal))
+        (asserts! (<= amount (get amount current-deposit)) ERR-INSUFFICIENT-BALANCE)
+
+        (let ((contract-balance (try! (contract-call? token-trait get-balance (as-contract tx-sender)))))
+            (asserts! (>= contract-balance amount) ERR-INSUFFICIENT-BALANCE)
+        )
+
+        (map-set user-deposits
+            { user: user-principal }
+            {
+                amount: (- (get amount current-deposit) amount),
+                last-deposit-block: (get last-deposit-block current-deposit)
+            })
+        
+        (var-set total-tvl (- (var-get total-tvl) amount))
+        (update-rate-limit user-principal)
+        
+        (as-contract
+            (try! (safe-token-transfer token-trait amount tx-sender user-principal)))
+        
+        (ok true)
+    )
+)
+
+;; SECURE TOKEN TRANSFERS
+
+(define-private (safe-token-transfer (token-trait <sip-010-trait>) (amount uint) (sender principal) (recipient principal))
+    (begin
+        (asserts! (not (var-get emergency-shutdown)) ERR-STRATEGY-DISABLED)
+        (try! (check-valid-amount amount))
+        (try! (check-valid-user recipient))
+        (try! (validate-token token-trait))
+        
+        (let ((sender-balance (unwrap-panic (contract-call? token-trait get-balance sender))))
+            (asserts! (>= sender-balance amount) ERR-INSUFFICIENT-BALANCE)
+        )
+        (contract-call? token-trait transfer amount sender recipient none)
+    )
+)
+
+;; YIELD & REWARD CALCULATIONS
+
+(define-private (calculate-rewards (user principal) (blocks uint))
+    (let
+        (
+            (user-deposit (unwrap-panic (get-user-deposit user)))
+            (weighted-apy (get-weighted-apy))
+        )
+        (/ (* (get amount user-deposit) weighted-apy blocks) (* u10000 u144 u365))
+    )
+)
+
+(define-public (claim-rewards (token-trait <sip-010-trait>))
+    (let
+        (
+            (user-principal tx-sender)
+            (rewards (calculate-rewards user-principal (- stacks-block-height 
+                (get last-deposit-block (unwrap-panic (get-user-deposit user-principal))))))
+        )
+        (try! (validate-token-extended token-trait))
+        (try! (check-rate-limit user-principal))
+        (asserts! (> rewards u0) ERR-INVALID-AMOUNT)
+        
+        (let ((contract-balance (try! (contract-call? token-trait get-balance (as-contract tx-sender)))))
+            (asserts! (>= contract-balance rewards) ERR-INSUFFICIENT-BALANCE)
+        )
+
+        (map-set user-rewards
+            { user: user-principal }
+            {
+                pending: u0,
+                claimed: (+ rewards 
+                    (get claimed (default-to { pending: u0, claimed: u0 }
+                        (map-get? user-rewards { user: user-principal }))))
+            })
+        
+        (update-rate-limit user-principal)
+        
+        (as-contract
+            (try! (safe-token-transfer token-trait rewards tx-sender user-principal)))
+        
+        (ok rewards)
+    )
+)
+
+;; PROTOCOL OPTIMIZATION & REBALANCING
+
+(define-private (rebalance-protocols)
+    (let
+        (
+            (total-allocations (fold + (map get-protocol-allocation (get-protocol-list)) u0))
+        )
+        (asserts! (<= total-allocations u10000) ERR-INVALID-AMOUNT)
+        (ok true)
+    )
+)
